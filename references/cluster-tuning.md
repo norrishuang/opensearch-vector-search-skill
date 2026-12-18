@@ -453,3 +453,25 @@ Number of coordinating nodes = max(2, number of data nodes / 10)
 - [OpenSearch Cluster Configuration](https://opensearch.org/docs/latest/install-and-configure/configuring-opensearch/)
 - [Performance Tuning Guide](https://opensearch.org/docs/latest/tuning-your-cluster/)
 - [Capacity Planning](https://opensearch.org/docs/latest/tuning-your-cluster/availability-and-recovery/cluster-manager/)
+
+## Vector-Specific Memory and Node Settings (OpenSearch 3.x)
+
+- **Heap stays at about 32 GiB regardless of instance size**, so larger instances
+  give a larger share to off-heap memory: about 51% on 2xlarge, 75% on 4xlarge,
+  88% on 8xlarge. Vector workloads favor vertical scaling for this reason.
+- **`knn.memory.circuit_breaker.limit` is a ceiling, not a reservation.** When it
+  trips, graphs are evicted LRU and latency collapses. A higher limit (50%) helps
+  memory-bound, fully in-memory clusters; a lower limit (about 30%) protects page
+  cache when disk-based or memory-optimized indexes share the node.
+- **Page cache is invisible on the managed service.** Only node-level
+  `SysMemoryUtilization` is exposed and it is normally high; do not alarm on it
+  alone. For 1-bit SQ, disk-based, memory-optimized, or Lucene vector indexes,
+  alarm on `ReadIOPS` vs provisioned, `IopsThrottle`, and search latency;
+  `KNNGraphMemoryUsage*` stays near zero on those paths.
+- **Shards per node**: 2.17+ allows 1,000 shards per 16 GiB heap, capped at 4,000
+  per node. Keep about 25 shards per GiB heap or fewer.
+- **Data nodes**: keep at or below about 100, scale in multiples of 3 (3 AZs),
+  prefer vertical scaling as the count approaches 100. Keep 3 dedicated masters
+  (M or R family, not C); use 4xlarge/8xlarge masters above 100 data nodes.
+- **Blue/green changes cold-start every disk-based index.** Schedule warm traffic
+  after instance type changes, version upgrades, and node replacement.

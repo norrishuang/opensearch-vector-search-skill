@@ -88,17 +88,39 @@ OpenSearch Optimized instances are purpose-built instance families for Amazon Op
 - Write-heavy workloads where refresh interval of 10s+ is acceptable
 
 **Not ideal for:**
-- **Vector search / k-NN workloads**: The 10-second minimum refresh interval and S3-sync architecture add latency. For latency-sensitive vector search, standard r7g/r8g instances are preferred
+- **Latency-sensitive vector search on OR1/OR2/OM2**: the 10-second minimum refresh interval and S3 write path add latency; prefer r7g/r8g. OI2 is a valid disk-based vector option; see below
 - Real-time search with sub-second refresh requirements
 - Read-heavy workloads with minimal indexing
 
-### Vector Search Considerations
+### Vector Search Considerations (updated for OpenSearch 3.9)
 
-For vector search workloads, optimized instances can be used but with caveats:
-- The 10-second refresh interval means newly indexed vectors won't be searchable immediately
-- S3 sync adds write latency, which can impact bulk vector indexing throughput
-- For pure vector search clusters, **r7g/r8g** instances provide better search latency
-- For mixed workloads (logs + vectors), OR2/OM2 can be cost-effective for the log portion
+OR1/OR2/OM2 and OI2 behave differently for vectors:
+
+- **OR1/OR2/OM2** (EBS + S3): the 10-second minimum refresh interval delays
+  visibility of new vectors, and the S3 write path adds ingest latency. In a
+  controlled indexing test (3 x 2xlarge, 2 replicas, CPU-saturated) OR2 matched
+  r8g write throughput within 3% while using 33-41% CPU vs 84-94%; the published
+  "70% higher than R7g" figure was not reproduced. Their value is CPU headroom from
+  segment replication, not raw speed or search latency. Keep latency-sensitive
+  vector search on r7g/r8g.
+- **OI2** (local NVMe + S3): measured equal to r8g on warm disk-based 1-bit SQ
+  vector search once r8g had gp3 16,000 IOPS (oi2.4xlarge 761-767 QPS vs r8g.4xlarge
+  759-767 QPS, 100M x 768d, OpenSearch 3.9). OI2 helps where local NVMe changes the
+  outcome:
+  - rebuilds: 100M import 1 h 56 min vs ~9 h 35 min on r8g with gp3 4,500 IOPS
+  - cold-start and idle recovery (no EBS throttle; first round after 17 h idle
+    still 171.5 QPS @80)
+  - hybrid (BM25 + k-NN) search with distinct queries, where r8g stayed
+    gp3-IOPS-bound (93.2 vs 31.4 QPS; part of the gap came from shard count)
+  - large or growing warm vector data: the 3.9 writable warm tier lets each warm
+    OI2 node manage up to 5x its local cache from S3-backed storage
+    (announcement, not benchmarked here)
+- Cost per node (us-east-1, 2026-12-18): oi2.4xlarge $1,703.64/month vs r8g.4xlarge
+  $1,142.45 + gp3. With a 1,000 GiB gp3 volume at 16,000 IOPS r8g totals
+  $1,416.45; capacity-matched to 3,493 GiB it totals $1,644.76 (OI2 +3.6%).
+- If an existing r8g cluster meets its query targets, warm throughput alone is no
+  reason to migrate. Evaluate OI2 for rebuild windows, cold-start SLAs, hybrid
+  search, or warm-tier growth, using the same index and settings on both.
 
 ## Requirements & Limitations
 

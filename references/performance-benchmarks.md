@@ -1,514 +1,142 @@
 # OpenSearch Vector Search Performance Benchmarks
 
-## Core Concepts
+Every number below carries its conditions. Do not compare rows that differ in
+version, dataset, warm state, storage, or query uniqueness without saying so.
+Section 1-5 are OpenSearch 3.x measurements (2026). Section 6 keeps earlier
+in-memory measurements whose OpenSearch version was not recorded.
+
+## How to Read and Produce Benchmarks
+
+- **Report the warm state.** Disk-based and memory-optimized results depend on page
+  cache warmth; cold vs warm differed 261x on the same index. Report `kb/query`
+  (disk read per shard query: cold > 1,000, half warm 5-10, warm < 0.5).
+- **Warm by query count.** Steady state needed tens of thousands of queries; 150k
+  queries later `kb/query` was still falling slowly. Discard the first run.
+- **Use distinct queries for capacity.** Repeating a small query set inflated
+  keyword QPS about 5x and hybrid QPS 7-16x.
+- **Report recall with every QPS number** and the `ef_search`, `oversample_factor`,
+  `k`, shard count, and replica count.
+- **Record storage throttling** (`IopsThrottle`, ReadIOPS vs provisioned) and CPU.
+  They decide whether the result is storage-bound or CPU-bound.
+- Use the bundled `opensearch-vector-benchmark` skill to run VectorDBBench.
+
+## 1. Disk-Based 1-bit SQ, 100M x 768d (LAION), OpenSearch 3.3 vs 3.7
+
+Single node, 123.6 GiB RAM, 16 vCPU, 787 GB gp3, FAISS HNSW m=16
+ef_construction=200, 12 shards, 0 replicas, k=100, ef_search=200, oversample 2,
+warm.
+
+| Version | Max QPS | Serial P95 | Serial P99 | Recall@100 | k-NN load time |
+|---|---:|---:|---:|---:|---:|
+| 3.3 | 2.84 | 0.913 s | 0.938 s | 0.9494 | 110.6 s |
+| 3.7 | 674.86 | 0.0106 s | 0.0339 s | 0.9525 | 7.8 s |
+
+The only material configuration difference was `knn.feature.prefetch.enabled`
+(absent on 3.3, true on 3.7).
+
+| Concurrency | 3.3 QPS | 3.3 avg latency | 3.7 QPS | 3.7 avg latency |
+|---:|---:|---:|---:|---:|
+| 50 | 2.53 | 18.26 s | 409.61 | 0.121 s |
+| 80 | 2.44 | 32.10 s | 539.54 | 0.147 s |
+| 100 | 2.70 | 36.17 s | 667.27 | 0.149 s |
+| 120 | 2.84 | 41.48 s | 674.86 | 0.177 s |
+
+Parameter effects on 3.7: see `quantization-1bit-32x.md` (ef 800 -> 200 at
+oversample 2: QPS +79%, recall 0.9617 -> 0.9525; k=10: 780.95 QPS).
+
+## 2. Memory-Optimized Search Scale-Out, Same Index, 3.7
+
+`index.knn.memory_optimized_search=true`, ef_search=100, oversample 2, k=100.
+
+| Topology | Total RAM | Warm QPS @100 | Warm avg @100 | Warm serial avg | CPU peak | Recall@100 |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 x r8g.4xlarge | 123.6 GiB | 93.79 | 1.062 s | 21.1 ms | 16% | 0.9477 |
+| 3 x r8g.2xlarge | 185.0 GiB | 771.35 | 129 ms | 11.4 ms | 85-93% | 0.9478 |
+
+Cold (new nodes after blue/green): 2.96 QPS @100, serial 208.9 ms. `graph_memory_usage`
+stayed 0 throughout; mapped buffers equalled the index size (310.2 GiB).
+0 query failures, 0 rejections, 0 circuit-breaker trips.
+
+## 3. gp3 IOPS A/B (3 x r8g.2xlarge, 3.7, same index)
+
+Only IOPS changed (4,500 -> 12,000).
+
+| Phase | Metric | 4,500 IOPS | 12,000 IOPS | Ratio |
+|---|---|---:|---:|---:|
+| Cold | QPS @100 | 2.9551 | 17.5033 | 5.92x |
+| Cold | Serial avg / P95 / P99 | 208.9 / 329.3 / 358.2 ms | 79.2 / 269.4 / 280.3 ms | 2.64x / 1.22x / 1.28x |
+| Warm (290k queries) | QPS @50 / @80 / @100 | 789.75 / 818.20 / 893.26 | 822.63 / 834.89 / 863.04 | 1.04x / 1.02x / 0.97x |
+
+Cold: IOPS peak utilization 112.9%, throughput 11.8%, CPU 2.9%, 4.35 KB per I/O.
+Warm: IOPS 1.5%, CPU peak 92.3%.
+
+## 4. r8g vs oi2, OpenSearch 3.9 vs 3.7 (2026-12, same 100M index)
+
+Single node each; 12 shards, 0 replicas, on-disk 32x, m=16, ef_construction=200,
+ef_search=100, k=100, oversample 2. 30 s per concurrency step.
+
+| Configuration | QPS @80 / @100 / @120 | P99 @120 | Serial p50 | Recall@100 |
+|---|---|---:|---:|---:|
+| r8g.4xlarge 3.9, gp3 4,500 IOPS (warmer re-run) | 166.4 / 221.5 / 305.7 | 0.823 s | 10.6 ms | 0.9369 |
+| r8g.4xlarge 3.9, gp3 16,000 IOPS | 753-763 / 749-773 / 759-767 | 0.192-0.198 s | 9.4-9.6 ms | 0.9327-0.9364 |
+| oi2.4xlarge 3.9, local NVMe | 747-762 / 756-771 / 761-767 | 0.195-0.235 s | 8.7-9.2 ms | 0.9351-0.9360 |
+| r8g.4xlarge 3.7, gp3 16,000 IOPS | 682-716 / 705-721 / 720-728 | 0.205-0.207 s | 9.3-9.5 ms | 0.9356-0.9365 |
+
+- On oi2, `ef_search` 100 vs 200 gave the same recall: the ceiling is set by
+  1-bit + oversample.
+- Cold first rounds: r8g 3.9 after snapshot restore at 4,500 IOPS: 0.21 QPS @80
+  (ReadIOPS only ~640, no throttle: random-read latency, not the IOPS cap); r8g
+  3.7 after force merge: 4.52 QPS @120; oi2 after 17 h idle: 171.5 QPS @80.
+- Import 100M (same EMR Serverless job): oi2 1 h 56 min; r8g 3.7 at 4,500 IOPS
+  ~9 h 35 min. Force merge on r8g 3.7: ~13-16 h, single merge thread re-quantizing.
+
+## 5. Keyword and Hybrid Capacity, Distinct Queries (2026-12)
+
+Index: 41,488,110 documents, Cohere multilingual v3 1024d vectors. Single nodes:
+oi2.4xlarge 3.9 (4 shards), r8g.4xlarge 3.9 and 3.7 (8 shards, gp3 16,000 IOPS).
+Hybrid = `multi_match` + `knn` (k=10), RRF rank_constant 60.
+
+| Workload | oi2 3.9 | r8g 3.9 | r8g 3.7 | Bottleneck |
+|---|---:|---:|---:|---|
+| Keyword, 80 repeated terms (peak QPS) | 1,819 | 1,343 | 1,288 | CPU |
+| Keyword, distinct | 330 | 275 | 254 | CPU (~91%); r8g disk 187-350 IOPS |
+| Hybrid, 80 repeated terms | 621 | 502 | 522 | - |
+| Hybrid, distinct | 93.2 | 31.4 | 31.2 | oi2 CPU ~90%; r8g EBS IOPS (~16,290, disk 100%, CPU ~36%) |
 
-This document provides performance benchmark data for OpenSearch vector search across different instance types, dataset sizes, and vector dimensions, helping you choose the right configuration. It includes detailed cost comparison analysis to help make optimal decisions between performance and cost.
+- Hybrid disk reads per request were 279 (4 shards) vs 546 (8 shards): about 70
+  reads per shard-level query. Normalized to 279 reads, r8g would reach ~58 QPS
+  [inferred], so about 1.9x of the 3.0x oi2 advantage came from shard count.
+- r8g hybrid warmup took 12-16 minutes in the first round; 2 minutes of warmup
+  under-reported by 26-42%.
+- Version differences disappear when EBS is the limit (31.4 vs 31.2).
 
-<!-- FALLBACK: opensearch, priority=1 -->
-<!-- FALLBACK: aws-pricing, priority=2, condition="cost-related" -->
+## 6. FP16 + Memory-Optimized Search, 10M x 768d, 3.5
 
-## Key Performance Metrics
+1 x r8g.4xlarge, `sq` fp16, no force merge.
 
-- **QPS (Queries Per Second)**: Queries per second, higher is better
-- **Latency (p95/p99)**: Latency percentiles, lower is better
-- **Recall@10/100**: Recall rate, higher is better (typically > 0.9 is excellent)
-- **ef_search**: HNSW search parameter, affects the balance between recall and performance
-- **Load Time**: Index build time (seconds)
+| mos | ef_search | QPS | P99 | Recall@10 |
+|---|---:|---:|---:|---:|
+| on | 100 / 200 / 400 | 786.17 / 787.33 / 786.91 | 7.7-7.9 ms | 0.9421 / 0.9433 / 0.9434 |
+| off | 100 / 200 | 481.98 / 346.95 | 8.7 / 9.3 ms | 0.9705 / 0.9882 |
 
-## Dataset Size and Instance Selection
+`ef_search` had no effect with mos on in this FP16/3.5 combination; do not apply
+the result to 1-bit SQ on 3.6+.
 
-### Small-Scale Dataset (1M Vectors)
+## 7. Earlier In-Memory Measurements (version not recorded)
 
-#### 1M Vectors, 1024 Dimensions
+Kept as rough references for FP32 in-memory HNSW. Prices and "recommended"
+labels from the original tables were removed because they could not be verified.
 
-**Recommended Configuration**: 2 × r7g.xlarge (2 shards, 1 replica)
+| Vectors x dim | Cluster | Shards / replicas | ef_search | QPS | P95 | Recall@100 |
+|---|---|---|---:|---:|---:|---:|
+| 1M x 1024 | 2 x r7g.xlarge | 2 / 1 | 40 / 100 / 200 | 1,327.56 / 1,145.40 / 931.13 | 8.4 / 9.2 / 10.5 ms | 0.8388 / 0.9143 / 0.9502 |
+| 1M x 1536 | 3 x r7g.2xlarge | 3 / 2 | 100 / 200 | 2,356.32 / 2,044.13 | 11.9 / 12.9 ms | 0.9746 / 0.9915 |
+| 10M x 768 | 3 x r8g.2xlarge | 3 / 0 | 40 / 100 / 200 | 2,078.03 / 1,741.79 / 1,333.02 | 6.8 / 7.3 / 8.1 ms | 0.8962 / 0.9389 / 0.9699 |
+| 10M x 1024 | 3 x r7g.2xlarge | 3 / 0 | 40 / 100 / 200 | 2,788.63 / 2,435.95 / 1,983.60 | 7.9 / 9.0 / 9.7 ms | 0.8082 / 0.8755 / 0.9133 |
+| 100M x 768 | 2 x r8g.16xlarge | 17 / 1 | 100 / 200 / 400 | 2,982.79 / 2,246.56 / 1,512.79 | 9.6 / 10.3 / 12.9 ms | 0.9343 / 0.9454 / 0.9513 |
 
-| ef_search | QPS | Latency (p95) | Recall@100 | Notes |
-|-----------|-----|---------------|------------|-------|
-| 40 | 1327.56 | 8.4ms | 0.8388 | Low-latency scenario |
-| 100 | 1145.40 | 9.2ms | 0.9143 | Balanced configuration |
-| 200 | 931.13 | 10.5ms | 0.9502 | High-recall scenario |
+The same earlier set reported disk-based 32x at 30-70 QPS on 5 x r8g.xlarge.
+That result predates prefetch and must not be used for 3.6+ sizing.
 
-**Key Findings**:
-- Using fp16 can improve performance by approximately 5%
-- 2 shards + 1 replica provides good availability
-- Load Time: ~1062 seconds
-
-#### 1M Vectors, 1536 Dimensions
-
-**Recommended Configuration**: 3 × r7g.2xlarge (3 shards, 2 replica)
-
-| ef_search | QPS | Latency (p95) | Recall@100 | Notes |
-|-----------|-----|---------------|------------|-------|
-| 100 | 2356.32 | 11.9ms | 0.9746 | Recommended configuration |
-| 200 | 2044.13 | 12.9ms | 0.9915 | High recall |
-
-**Load Time**: ~852 seconds
-
-### Medium-Scale Dataset (10M Vectors)
-
-#### 10M Vectors, 768 Dimensions
-
-**Recommended Configuration**: 3 × r8g.2xlarge (3 shards, 0 replica)
-
-| ef_search | QPS | Latency (p95) | Recall@100 | Notes |
-|-----------|-----|---------------|------------|-------|
-| 40 | 2078.03 | 6.8ms | 0.8962 | Low latency |
-| 100 | 1741.79 | 7.3ms | 0.9389 | Balanced configuration |
-| 200 | 1333.02 | 8.1ms | 0.9699 | High recall |
-
-**Key Findings**:
-- 6 shards configuration can improve concurrent performance
-- ef_construction=400, m=20 can optimize index quality
-- GPU acceleration can improve index build speed by approximately 45%
-
-#### 10M Vectors, 1024 Dimensions
-
-**Recommended Configuration**: 3 × r7g.2xlarge (3 shards, 0 replica)
-
-| ef_search | QPS | Latency (p95) | Recall@100 | Notes |
-|-----------|-----|---------------|------------|-------|
-| 40 | 2788.63 | 7.9ms | 0.8082 | Low latency |
-| 100 | 2435.95 | 9.0ms | 0.8755 | Balanced configuration |
-| 200 | 1983.60 | 9.7ms | 0.9133 | High recall |
-
-**Load Time**: ~6078 seconds
-
-**High-Performance Configuration**: 2 × r7g.16xlarge (16 shards)
-- ef_search=100: QPS 1856, Latency 9.8ms, Recall@100 0.9245
-- Load Time: ~54979 seconds
-
-### Large-Scale Dataset (100M Vectors)
-
-#### 100M Vectors, 768 Dimensions
-
-**In-Memory Mode Configuration**: r8g.16xlarge.search × 2 (17 shards, 1 replica)
-
-| ef_search | QPS | Latency (p95) | Recall@100 | Memory Usage |
-|-----------|-----|---------------|------------|--------------|
-| 100 | 2982.79 | 9.6ms | 0.9343 | 315GB × 2 (86.2%) |
-| 200 | 2246.56 | 10.3ms | 0.9454 | High memory usage |
-| 400 | 1512.79 | 12.9ms | 0.9513 | Highest recall |
-
-**On-Disk Mode Configuration**: r8g.xlarge × 5 (10 shards, 1 replica, ondisk 32x)
-
-| ef_search | QPS | Latency (p95) | IOPS | Throughput | Memory Usage |
-|-----------|-----|---------------|------|------------|--------------|
-| 100 | 32.83 | 132.9ms | 4500 | 250MB/s | 9.7GB/node (83.6%) |
-| 200 | 32.59 | 170.2ms | 4500 | 250MB/s | Low memory |
-
-**High IOPS Configuration**: IOPS 9000, Throughput 500MB/s
-- ef_search=100: QPS 73.48, Latency 114.9ms
-- Performance improvement of approximately 2.2×
-
-**Key Findings**:
-- On-disk mode significantly reduces QPS (approximately 1/100)
-- High IOPS can partially mitigate on-disk mode performance loss
-- In-memory mode is suitable for low-latency requirements
-- On-disk mode is suitable for cost-sensitive scenarios
-
-## Quantization Compression (Binary Quantization)
-
-### BQ Performance Comparison (1M Vectors, 1 × r8g.4xlarge)
-
-#### Standard Mode (No Compression)
-
-| Shards | ef_search | QPS | Latency (p95) | Recall@100 |
-|--------|-----------|-----|---------------|------------|
-| 1 | 100 | 4889.04 | 6.5ms | 0.9697 |
-| 1 | 200 | 4294.15 | 6.1ms | 0.9812 |
-
-#### BQ 1-bit (oversample-factor 20)
-
-| Shards | ef_search | QPS | Latency (p95) | Recall@100 | Performance Change |
-|--------|-----------|-----|---------------|------------|---------------------|
-| 1 | 100 | 3097.73 | 7.9ms | 0.7659 | -37% QPS, -21% Recall |
-| 8 | 100 | 570.04 | 11.4ms | 0.9243 | Multi-shard compensation |
-
-#### BQ 4-bit (oversample-factor 20)
-
-| Shards | ef_search | QPS | Latency (p95) | Recall@100 | Performance Change |
-|--------|-----------|-----|---------------|------------|---------------------|
-| 8 | 100 | 541.84 | 11.8ms | 0.9598 | High recall |
-| 8 | 200 | 461.32 | 13.1ms | 0.9838 | Near lossless |
-
-**Key Findings**:
-- BQ 1-bit: 32× memory savings, but noticeable recall degradation
-- BQ 4-bit: 8× memory savings, near-lossless recall
-- Reducing oversample-factor from 20 to 10 can improve QPS by approximately 54%
-- Multi-shard configuration can compensate for performance loss from quantization
-
-## On-Disk Mode Cost-Effectiveness Analysis
-
-### 10M Vectors, 1024 Dimensions Comparison
-
-#### In-Memory Mode (om2.2xlarge.search × 1)
-
-| Compression | ef_search | QPS | Latency (p95) | Recall@100 | Memory |
-|-------------|-----------|-----|---------------|------------|--------|
-| 8x | 100 | 2012.46 | 7.1ms | 0.9214 | Standard |
-| 32x | 100 | 1497.58 | 6.1ms | 0.9033 | 2.7MB |
-
-#### On-Disk Mode (om2.2xlarge.search × 1, 4 shards)
-
-| Compression | ef_search | QPS | Latency (p95) | Recall@100 | Cost |
-|-------------|-----------|-----|---------------|------------|------|
-| 8x | 100 | 43.58 | 148.4ms | 0.9214 | $760.51/month |
-| 32x | 100 | 41.61 | 101.8ms | 0.9033 | Lower cost |
-
-**Key Findings**:
-- On-disk mode reduces QPS by approximately 98%
-- Latency increases by approximately 20×
-- Suitable for batch processing or cost-sensitive scenarios
-- Unstable: QPS fluctuates between 40-1500, affected by EBS IOPS
-
-### 1M Vectors, 1024 Dimensions Comparison
-
-#### Memory-Optimized Instances (om2.2xlarge.search × 1)
-
-| Compression | ef_search | QPS | Latency (p95) | Recall@100 | Memory |
-|-------------|-----------|-----|---------------|------------|--------|
-| 32x | 100 | 1710.08 | 7.0ms | 0.8958 | 273KB |
-| 8x | 100 | 1384.60 | 7.3ms | 0.9305 | 648KB |
-
-#### General-Purpose Instances (r8g.xlarge × 1, $617.22/month)
-
-| Compression | ef_search | QPS | Latency (p95) | Recall@100 |
-|-------------|-----------|-----|---------------|------------|
-| 8x | 100 | 730.89 | 7.1ms | 0.9317 |
-| 8x | 200 | 564.56 | 8.3ms | 0.9634 |
-
-**Cost Optimization Recommendations**:
-- General-purpose instances are more economical for small datasets
-- 8x compression provides the best cost-effectiveness
-- 32x compression is suitable for extreme memory-constrained scenarios
-
-## GPU Acceleration Results
-
-### 100M Vectors, 768 Dimensions (3 × r8g.2xlarge)
-
-| Configuration | Index Time | Speedup |
-|---------------|------------|---------|
-| No GPU | 56271 seconds | Baseline |
-| GPU Enabled | 31037 seconds | 1.81× |
-
-**Query Performance** (6 shards, 0 replica, ondisk):
-
-| ef_search | QPS | Latency (p95) | Recall@100 |
-|-----------|-----|---------------|------------|
-| 100 | 1653.50 | 7.9ms | 0.9121 |
-| 200 | 1460.13 | 8.0ms | 0.9243 |
-| 400 | 1217.60 | 8.6ms | 0.9291 |
-
-**Key Findings**:
-- GPU accelerates index building by approximately 45-81%
-- Query performance is not affected by GPU
-- Suitable for scenarios requiring frequent index rebuilds
-
-## Instance Selection Recommendations
-
-### Selection by Data Scale (with Cost Comparison)
-
-| Data Scale | Dimensions | Recommended Instance | Shards | Replica | Expected QPS | Expected Latency | Monthly Cost (USD) |
-|------------|------------|---------------------|--------|---------|--------------|------------------|--------------------|
-| 1M | 1024 | 2 × r7g.xlarge | 2 | 1 | 1000+ | < 10ms | ~$308 |
-| 1M | 1024 (compressed) | 1 × r8g.xlarge | 1 | 0 | 700+ | < 10ms | ~$154 (50% savings) |
-| 1M | 1536 | 3 × r7g.2xlarge | 3 | 2 | 2000+ | < 12ms | ~$924 |
-| 10M | 768 | 3 × r8g.2xlarge | 3-6 | 0-1 | 1500+ | < 8ms | ~$616 |
-| 10M | 1024 | 3 × r7g.2xlarge | 3 | 0 | 2000+ | < 10ms | ~$924 |
-| 10M | 1024 (compressed) | 2 × r8g.2xlarge | 4 | 0 | 1200+ | < 12ms | ~$616 (33% savings) |
-| 100M | 768 (in-memory) | 2 × r8g.16xlarge | 17 | 1 | 2500+ | < 10ms | ~$4,934 |
-| 100M | 768 (on-disk) | 5 × r8g.xlarge | 10 | 1 | 30-70 | < 200ms | ~$970 (80% savings) |
-
-**Cost Notes**:
-- Costs are based on AWS us-east-1 region on-demand pricing
-- On-disk mode costs include EBS storage fees
-- Using Reserved Instances can save an additional 30-60%
-- Compressed mode uses 8x quantization compression
-
-### Selection by Performance Requirements (with Cost Tradeoffs)
-
-**Low-Latency Scenario** (< 10ms):
-- Use in-memory mode
-- ef_search = 40-100
-- Choose high-frequency CPU instances (r7g/r8g)
-- Avoid on-disk mode
-- **Cost**: High (baseline)
-- **Use Case**: Real-time recommendations, search services
-
-**High-Throughput Scenario** (> 2000 QPS):
-- Increase the number of shards
-- Use large instances (4xlarge+)
-- Consider multiple replicas to distribute load
-- **Cost**: Very high (baseline × 2-3)
-- **Use Case**: High-traffic applications
-
-**Cost-Optimized Scenario**:
-- Use on-disk mode + quantization compression
-- Accept higher latency (100-200ms)
-- Suitable for batch processing or offline scenarios
-- **Cost**: Low (50-80% savings)
-- **Use Case**: Batch processing, data analytics, MVP stage
-
-**High-Recall Scenario** (Recall > 0.95):
-- ef_search = 200-400
-- ef_construction = 400+
-- Avoid excessive quantization compression
-- **Cost**: Medium-high (baseline × 1.2-1.5)
-- **Use Case**: Precision matching, mission-critical workloads
-
-**Balanced Scenario** (Recommended):
-- Use 8x quantization compression
-- ef_search = 100-200
-- In-memory mode + reasonable sharding
-- **Cost**: Medium (30-50% savings)
-- **Use Case**: Most production environments
-
-## Parameter Tuning Recommendations
-
-### HNSW Parameters
-
-**ef_construction**:
-- Default: 128
-- High-quality index: 200-400
-- Tradeoff: Higher values increase indexing time but improve recall
-
-**m (connections)**:
-- Default: 16
-- High-dimensional data: 20-24
-- Tradeoff: Higher values increase memory but improve recall
-
-**ef_search**:
-- Low latency: 40-100
-- Balanced: 100-200
-- High recall: 200-400
-
-### Quantization Compression Parameters
-
-**oversample-factor**:
-- BQ 1-bit: 10-20
-- BQ 4-bit: 20
-- Tradeoff: Higher values improve recall but reduce performance
-
-**Compression Ratio Selection**:
-- 32x (1-bit): Extreme memory constraints, acceptable recall loss
-- 8x (4-bit): Recommended, near-lossless recall
-- No compression: Sufficient memory, pursuing maximum performance
-
-### Sharding Strategy
-
-**Number of Shards**:
-- Small dataset (< 10M): 2-4 shards
-- Medium dataset (10M-50M): 6-9 shards
-- Large dataset (> 50M): 10-17 shards
-- Rule of thumb: shards ≈ CPU cores × 1.5
-
-**Number of Replicas**:
-- Development environment: 0 replicas
-- Production environment: 1-2 replicas
-- High availability: 2 replicas (3 AZs)
-
-## Common Issues
-
-### Issue 1: Unstable QPS with Large Fluctuations
-
-**Symptoms**: QPS fluctuates from tens to thousands, latency also fluctuates significantly
-
-**Causes**:
-- EBS IOPS throttling in on-disk mode
-- Insufficient memory causing frequent page swaps
-- Excessive JVM GC pressure
-
-**Solutions**:
-1. Check EBS IOPS and throughput configuration
-2. Increase IOPS to 9000+, throughput to 500MB/s+
-3. Monitor memory usage, consider upgrading instances
-4. Adjust JVM heap size
-
-### Issue 2: Recall Lower Than Expected
-
-**Symptoms**: Recall@100 < 0.9
-
-**Causes**:
-- ef_search set too low
-- Excessive quantization compression loss
-- Insufficient index quality
-
-**Solutions**:
-1. Increase ef_search to 200+
-2. Use 4-bit instead of 1-bit quantization
-3. Increase ef_construction to 400+
-4. Increase oversample-factor
-
-### Issue 3: Excessive Memory Usage
-
-**Symptoms**: Memory usage > 85%, frequent OOM
-
-**Causes**:
-- Dataset too large
-- Compression not enabled
-- Too many replicas
-
-**Solutions**:
-1. Enable quantization compression (8x or 32x)
-2. Use on-disk mode
-3. Reduce the number of replicas
-4. Upgrade to memory-optimized instances
-
-### Issue 4: Index Build Time Too Long
-
-**Symptoms**: Load Time > 10 hours
-
-**Causes**:
-- Dataset too large
-- ef_construction set too high
-- Single-threaded writes
-
-**Solutions**:
-1. Enable GPU acceleration (45-81% improvement)
-2. Reduce ef_construction to 128-200
-3. Increase the number of write threads
-4. Use more shards for parallel building
-
-## Performance Testing Tools
-
-**Recommended Tools**:
-- opensearch-benchmark: Official performance testing tool
-- vector-search-benchmark: Vector search-specific benchmarking tool
-
-**Key Metrics to Monitor**:
-- CloudWatch: CPU, Memory, IOPS, Network
-- OpenSearch Metrics: JVM heap, GC, Query latency
-- Custom Metrics: QPS, Recall, Index size
-
-## Cost Comparison Analysis
-
-### Cost-Effectiveness Comparison of Different Configurations
-
-#### Small-Scale Scenario (1M Vectors, 768 Dimensions)
-
-| Configuration | Instance Setup | Monthly Cost | QPS | Latency | Cost/1000 QPS |
-|---------------|----------------|-------------|-----|---------|---------------|
-| Standard In-Memory | 2 × r8g.xlarge | $308 | 1,327 | 8.4ms | $232 |
-| 8x Compression | 1 × r8g.xlarge | $154 | 730 | 7.1ms | $211 |
-| 32x Compression | 1 × r8g.large | $77 | 400 | 8.5ms | $193 |
-| On-Disk Mode | 1 × r8g.large | $95 | 25 | 150ms | $3,800 |
-
-**Best Choice**: 8x compression (best cost-effectiveness)
-
-#### Medium-Scale Scenario (10M Vectors, 1024 Dimensions)
-
-| Configuration | Instance Setup | Monthly Cost | QPS | Latency | Cost/1000 QPS |
-|---------------|----------------|-------------|-----|---------|---------------|
-| Standard In-Memory | 3 × r7g.2xlarge | $924 | 2,435 | 9.0ms | $379 |
-| 8x Compression | 2 × r8g.2xlarge | $616 | 1,200 | 11ms | $513 |
-| On-Disk Mode | 1 × om2.2xlarge | $761 | 43 | 148ms | $17,698 |
-
-**Best Choice**: 
-- High-performance needs: Standard in-memory
-- Cost-sensitive: 8x compression (33% savings)
-
-#### Large-Scale Scenario (100M Vectors, 768 Dimensions)
-
-| Configuration | Instance Setup | Monthly Cost | QPS | Latency | Cost/1000 QPS |
-|---------------|----------------|-------------|-----|---------|---------------|
-| In-Memory Mode | 2 × r8g.16xlarge | $4,934 | 2,982 | 9.6ms | $1,655 |
-| On-Disk Mode (Standard) | 5 × r8g.xlarge | $770 | 32 | 132ms | $24,063 |
-| On-Disk Mode (High IOPS) | 5 × r8g.xlarge | $970 | 73 | 114ms | $13,288 |
-
-**Best Choice**:
-- Real-time services: In-memory mode
-- Batch processing: On-disk mode (80% savings)
-
-### Compression Level Cost-Effectiveness Analysis
-
-#### 1M Vectors, 1024 Dimensions, Single Instance Comparison
-
-| Compression Level | Instance Type | Monthly Cost | Memory Usage | QPS | Recall | Cost-Effectiveness Score |
-|-------------------|---------------|-------------|--------------|-----|--------|--------------------------|
-| No Compression | r8g.4xlarge | $617 | 8.7 GB | 4,889 | 0.970 | 7.9 |
-| 8x (4-bit) | r8g.xlarge | $154 | 1.1 GB | 730 | 0.960 | **9.5** ⭐ |
-| 32x (1-bit) | r8g.large | $77 | 273 KB | 400 | 0.766 | 5.2 |
-
-**Cost-Effectiveness Score** = (QPS × Recall) / Cost × 100
-
-**Conclusion**: 8x compression provides the best cost-effectiveness
-
-### Replica Strategy Cost Impact
-
-| Replicas | Cost Multiplier | Availability | Read Performance | Recommended Scenario |
-|----------|-----------------|--------------|------------------|---------------------|
-| 0 | 1× | Low | Baseline | Development/Testing |
-| 1 | 2× | High | +50% | Production (recommended) |
-| 2 | 3× | Very high | +100% | Mission-critical services |
-
-**Cost Optimization Recommendations**:
-- Development environment: 0 replicas (50% savings)
-- Production environment: 1 replica (balance cost and availability)
-- Mission-critical services: 2 replicas (highest availability)
-
-### Reserved Instances Cost Savings
-
-#### 1-Year Reserved Instance Discounts
-
-| Instance Type | On-Demand Price | 1-Year Reserved | Savings | 3-Year Reserved | Savings |
-|---------------|-----------------|-----------------|---------|-----------------|---------|
-| r8g.xlarge | $154/month | $108/month | 30% | $77/month | 50% |
-| r8g.2xlarge | $308/month | $216/month | 30% | $154/month | 50% |
-| r8g.4xlarge | $617/month | $432/month | 30% | $308/month | 50% |
-| r8g.16xlarge | $2,467/month | $1,727/month | 30% | $1,234/month | 50% |
-
-**Break-Even Period**:
-- 1-year reserved: Takes effect immediately
-- 3-year reserved: Suitable for long-term stable services
-
-### Overall Cost Optimization Strategy
-
-#### Cost Optimization Priority
-
-1. **Use 8x Quantization Compression** → 50-75% savings
-   - Near-lossless recall
-   - Takes effect immediately
-   - No architecture changes required
-
-2. **Optimize Replica Configuration** → 33-50% savings
-   - Use 0 replicas for development environments
-   - Use 1 replica for production environments
-   - Avoid excessive redundancy
-
-3. **Use Reserved Instances** → 30-50% savings
-   - 1-year reserved suitable for most scenarios
-   - 3-year reserved suitable for core services
-   - Requires long-term commitment
-
-4. **Consider On-Disk Mode** → 50-80% savings
-   - Only suitable for batch processing scenarios
-   - Must accept higher latency
-   - Requires high IOPS EBS
-
-5. **Right-Size Instances** → 20-40% savings
-   - Monitor resource utilization
-   - Target 60-80% CPU/memory
-   - Evaluate and adjust periodically
-
-#### Cost Optimization Decision Tree
-
-```
-Can you accept 5% recall loss?
-├─ Yes → Use 8x compression (recommended)
-│   └─ Is this a production environment?
-│       ├─ Yes → 1 replica + 1-year RI → Total savings 65%
-│       └─ No → 0 replicas → Total savings 75%
-└─ No → Can you accept 100ms+ latency?
-    ├─ Yes → On-disk mode + 32x compression → Total savings 80%
-    └─ No → Standard configuration + 1-year RI → Total savings 30%
-```
-
-## Reference Resources
-
-- OpenSearch k-NN Official Documentation
-- HNSW Algorithm Paper
-- Binary Quantization Technical Documentation
-- AWS EC2 Instance Type Comparison
-- [AWS Pricing Calculator](https://calculator.aws/) - Cost estimation tool
-- [OpenSearch Cost Optimization Blog](https://aws.amazon.com/blogs/big-data/) - Latest optimization techniques
+GPU-accelerated index build (100M x 768d, 3 x r8g.2xlarge): 56,271 s -> 31,037 s
+(1.81x); query performance unaffected.

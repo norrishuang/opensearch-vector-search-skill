@@ -9,7 +9,7 @@ only the terms needed for the current decision.
 
 ## Interaction Pattern
 
-Start with the four-item form below. Adapt it to facts already provided and omit
+Start with the five-item form below. Adapt it to facts already provided and omit
 answered fields. The user may reply with option numbers, labels, custom values, or
 "not sure". Do not show the advanced form in the same message unless the user asks
 for all parameters or has already supplied most basic inputs.
@@ -34,6 +34,12 @@ for all parameters or has already supplied most basic inputs.
    C. 两者平衡
    D. 请比较多个方案
 
+5. OpenSearch 版本（会改变可选方案）
+   A. 3.9 或新建集群
+   B. 3.6 - 3.8
+   C. 3.5 或更早
+   D. 不确定
+
 你只回答前两项也可以；算法、压缩和集群配置可以由我推荐。
 ```
 
@@ -50,23 +56,26 @@ the candidate configurations. Present this expanded menu when useful:
    D. 不确定，请推荐
 
 2. 运行模式
-   A. 内存模式（低延迟、成本较高）
-   B. on-disk 模式（节省内存、依赖存储性能）
+   A. 内存模式（1x/2x，低延迟、内存成本高）
+   B. 磁盘模式（compression_level 4x-32x，量化码在内存、全精度向量在磁盘，
+      需 OpenSearch 3.6+，建议 3.7+）
    C. 两种都比较
    D. 不确定，请推荐
 
 3. 压缩/量化
    A. 不压缩 FP32（质量优先）
-   B. FP16，2x
-   C. Byte/Int8，4x（稳妥的成本优化起点）
-   D. 4-bit，8x
-   E. 2-bit，16x
-   F. 1-bit SQ，32x（成本优先，需验证召回率）
+   B. FP16 / half_float，2x（half_float 需 3.9）
+   C. 4-bit SQ，8x（3.9+，磁盘模式）
+   D. 2-bit SQ，16x（3.9+，磁盘模式）
+   E. 1-bit SQ，32x（3.6+，成本优先的默认起点，需验证召回率）
+   F. half_float + 1-bit，16x（3.9+，磁盘上的全精度副本减半）
    G. 比较多个方案
    H. 不确定，请推荐
 
 4. 性能目标
    峰值 QPS、P95/P99 延迟、top-k、目标 Recall
+   查询是否大量重复（热点查询）还是基本不重复
+   重启/扩容后的冷启动能容忍多久
 
 5. 可用性与数据增长
    副本数：0 / 1（生产常用）/ 2 / 不确定
@@ -143,16 +152,24 @@ Use defaults as starting points, not hidden decisions:
 - `m`: 16
 - replicas: 1 for a production estimate, 0 for a development estimate
 - compare these candidates when mode/compression is unknown:
-  - quality-first: in-memory FP32 or FP16/2x
-  - balanced: in-memory byte/4x
-  - cost-first for latency-tolerant workloads: on-disk 16x or 32x
+  - quality-first: in-memory FP32 (or FP16 only if it lands on a cheaper
+    instance tier; check the FP16 sizing trap in `quantization-techniques.md`)
+  - balanced: disk-based 2-bit/4-bit SQ (16x/8x) on 3.9, or `half_float` 16x;
+    on 3.6-3.8 use disk-based 32x with a higher `oversample_factor`
+  - cost-first: disk-based 1-bit SQ (32x) on 3.6+, preferably 3.7+
 
-Do not recommend on-disk based only on vector count. QPS, tail latency, recall,
-EBS IOPS/throughput, page cache, and OpenSearch version materially affect it.
+Do not recommend disk-based search based only on vector count. QPS per node,
+tail latency, cold-start tolerance, recall, page cache vs rescore pool, EBS IOPS,
+and OpenSearch version materially affect it.
 
-For 1-bit SQ/32x, require OpenSearch 3.6+ and prefer 3.7+; read
-`quantization-1bit-32x.md`. If the version is unknown, label the option
-version-dependent.
+Version gates (read `version-capabilities-3x.md`):
+
+- < 3.6: no disk-based option; recommend upgrading first if cost matters.
+- 3.6-3.8: 1-bit SQ (32x) available; 2-bit/4-bit SQ and `half_float` are not.
+- 3.9: all SQ levels, `half_float`, bf16; use `compression_level` instead of `mode`.
+- Unknown: present version-dependent options with their minimum version.
+
+For 1-bit SQ/32x read `quantization-1bit-32x.md`.
 
 ## Handling Missing Optional Inputs
 
@@ -162,8 +179,8 @@ comparison using clearly labeled scenarios:
 1. development: 0 replicas
 2. production baseline: 1 replica
 3. balanced compression: byte/4x
-4. cost-first candidate: on-disk 32x only when version and latency constraints
-   make it plausible
+4. cost-first candidate: disk-based 1-bit SQ (32x) when the version is 3.6+ or
+   unknown (label it version-dependent)
 
 Assume zero non-vector data only for an explicitly labeled vector-only lower bound.
 Do not present that result as the production estimate.
@@ -177,7 +194,8 @@ next because they commonly change node count or architecture:
 - indexing/update rate
 - filter selectivity and hybrid-search use
 - availability target and AZ topology
-- OpenSearch version and Region
+- OpenSearch version (gates disk-based, 2/4-bit SQ, and half_float) and Region
+- whether queries repeat (hot set) or are mostly distinct, and cold-start tolerance
 - non-vector primary data size or average non-vector bytes per document
 - target shard size and active-shard-to-vCPU ratio
 
@@ -198,6 +216,7 @@ Before calculating, summarize normalized values in a compact table:
 | Active shards per vCPU | ... | selected/default 1 |
 | QPS and latency | ... | provided/unknown |
 | Version and Region | ... | provided/unknown |
+| Query uniqueness / cold-start tolerance | ... | provided/unknown |
 
 Ask for correction only when a required or high-impact interpretation is
 ambiguous. Otherwise proceed and keep assumptions visible in the result.

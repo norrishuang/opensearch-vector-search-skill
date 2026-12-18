@@ -203,6 +203,90 @@ class EstimateVectorResourcesTests(unittest.TestCase):
                 )
             )
 
+    def disk_based_args(self, *extra: str):
+        return self.parse(
+            "--vector-count",
+            "100000000",
+            "--dimension",
+            "768",
+            "--memory-compression",
+            "32",
+            "--replicas",
+            "0",
+            "--rescore-bytes-per-dimension",
+            "4",
+            "--instance-memory-gib",
+            "128",
+            "--instance-vcpu",
+            "16",
+            *extra,
+        )
+
+    def test_qps_floor_can_win(self) -> None:
+        result = self.module.estimate(
+            self.disk_based_args(
+                "--peak-qps", "2000", "--qps-per-node", "760",
+                "--opensearch-version", "3.9",
+            )
+        )
+        self.assertEqual(result.nodes_by_qps, 3)
+        self.assertEqual(result.final_data_nodes, 3)
+        self.assertEqual(result.winning_constraints, ["qps"])
+
+    def test_qps_inputs_must_be_paired(self) -> None:
+        with self.assertRaisesRegex(ValueError, "peak-qps and qps-per-node"):
+            self.module.estimate(self.disk_based_args("--peak-qps", "500"))
+
+    def test_rescore_pool_and_page_cache_coverage(self) -> None:
+        result = self.module.estimate(
+            self.disk_based_args("--opensearch-version", "3.9")
+        )
+        self.assertAlmostEqual(result.rescore_pool_gib, 286.1, places=1)
+        # 128 GiB node: 32 GiB heap, minus 22.95 GiB KNN memory = ~73 GiB cache
+        self.assertAlmostEqual(result.page_cache_coverage, 0.255, places=2)
+        self.assertTrue(any("page cache covers" in w for w in result.warnings))
+
+    def test_half_float_halves_rescore_pool(self) -> None:
+        result = self.module.estimate(
+            self.parse(
+                "--vector-count", "100000000", "--dimension", "768",
+                "--memory-compression", "16", "--bytes-per-dimension", "2",
+                "--replicas", "0", "--rescore-bytes-per-dimension", "2",
+                "--opensearch-version", "3.8",
+            )
+        )
+        self.assertAlmostEqual(result.rescore_pool_gib, 143.05, places=1)
+        # 2 bytes/dim / 16 = 1 bit per dimension: same KNN memory as float 32x
+        self.assertAlmostEqual(result.total_knn_memory_gib, 22.95, places=1)
+        self.assertTrue(any("half_float" in w for w in result.warnings))
+
+    def test_min_page_cache_coverage_adds_node_floor(self) -> None:
+        result = self.module.estimate(
+            self.disk_based_args("--min-page-cache-coverage", "1.0")
+        )
+        # (286.1 + 22.95) / 96 GiB cache per 128 GiB node -> 4 nodes
+        self.assertEqual(result.nodes_by_page_cache, 4)
+        self.assertEqual(result.final_data_nodes, 4)
+        self.assertIn("page_cache", result.winning_constraints)
+
+    def test_version_gate_below_36(self) -> None:
+        result = self.module.estimate(
+            self.disk_based_args("--opensearch-version", "3.3")
+        )
+        self.assertTrue(any("below OpenSearch 3.6" in w for w in result.warnings))
+
+    def test_unknown_version_flags_disk_based(self) -> None:
+        result = self.module.estimate(self.disk_based_args())
+        self.assertTrue(any("version unknown" in w for w in result.warnings))
+
+    def test_in_memory_has_no_version_warning(self) -> None:
+        result = self.module.estimate(
+            self.parse("--vector-count", "1000000", "--dimension", "768",
+                       "--non-vector-gib", "10")
+        )
+        self.assertFalse(any("version" in w for w in result.warnings))
+        self.assertIsNone(result.rescore_pool_gib)
+
 
 if __name__ == "__main__":
     unittest.main()

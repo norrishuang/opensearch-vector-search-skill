@@ -42,6 +42,11 @@ class Estimate:
     winning_constraints: list[str]
     ebs_gib_per_final_node: float | None
     warnings: list[str]
+    nodes_by_qps: int | None = None
+    rescore_pool_gib: float | None = None
+    page_cache_per_node_gib: float | None = None
+    page_cache_coverage: float | None = None
+    nodes_by_page_cache: int | None = None
 
 
 def positive(value: str) -> float:
@@ -56,6 +61,51 @@ def non_negative(value: str) -> float:
     if number < 0:
         raise argparse.ArgumentTypeError("must be zero or greater")
     return number
+
+
+def parse_version(value: str | None) -> tuple[int, int] | None:
+    if not value:
+        return None
+    parts = value.strip().split(".")
+    try:
+        major = int(parts[0])
+        minor = int(parts[1]) if len(parts) > 1 else 0
+    except ValueError as exc:
+        raise ValueError(f"cannot parse OpenSearch version '{value}'") from exc
+    return major, minor
+
+
+def version_warnings(args: argparse.Namespace) -> list[str]:
+    """Version gates for disk-based search and 3.9-only encodings."""
+    warnings: list[str] = []
+    version = parse_version(getattr(args, "opensearch_version", None))
+    disk_based = args.rescore_bytes_per_dimension > 0
+    if version is None:
+        if disk_based or args.memory_compression >= 8:
+            warnings.append(
+                "OpenSearch version unknown: disk-based search needs 3.6+ "
+                "(3.7+ preferred); 2-bit/4-bit SQ and half_float need 3.9"
+            )
+        return warnings
+    if disk_based and version < (3, 6):
+        warnings.append(
+            "disk-based search below OpenSearch 3.6 lacks prefetch; a memory-starved "
+            "100M x 768d index measured 2.84 QPS on 3.3 vs 674.86 on 3.7. "
+            "Upgrade before sizing"
+        )
+    elif disk_based and version < (3, 7):
+        warnings.append(
+            "OpenSearch 3.6: confirm knn.feature.prefetch.enabled=true "
+            "(enabled by default from 3.7)"
+        )
+    if args.memory_compression in (8.0, 16.0) and version < (3, 9):
+        warnings.append(
+            "8x/16x before OpenSearch 3.9 cannot use 2-bit/4-bit SQ (sq supports "
+            "only 1 and 16 bits before 3.9); verify the encoder in the mapping"
+        )
+    if args.rescore_bytes_per_dimension == 2 and version < (3, 9):
+        warnings.append("half_float vectors require OpenSearch 3.9")
+    return warnings
 
 
 def candidate(value: str) -> Candidate:
@@ -146,6 +196,37 @@ def parser() -> argparse.ArgumentParser:
             "INSTANCE:MEMORY_GIB:VCPU:EBS_GIB:MONTHLY_PRICE"
         ),
     )
+    result.add_argument(
+        "--peak-qps",
+        type=positive,
+        help="Peak search QPS; requires --qps-per-node to become a node floor",
+    )
+    result.add_argument(
+        "--qps-per-node",
+        type=positive,
+        help="Measured warm QPS per data node for this workload (benchmark-derived)",
+    )
+    result.add_argument(
+        "--rescore-bytes-per-dimension",
+        type=non_negative,
+        default=0.0,
+        help=(
+            "Disk-based search only: bytes/dimension of the full-precision vectors "
+            "read during rescoring (4 for float, 2 for half_float). 0 = in-memory"
+        ),
+    )
+    result.add_argument(
+        "--min-page-cache-coverage",
+        type=positive,
+        help=(
+            "Optional floor: required (cluster page cache / rescore pool) ratio. "
+            "Unset = report coverage only"
+        ),
+    )
+    result.add_argument(
+        "--opensearch-version",
+        help="Target OpenSearch version, e.g. 3.9; enables version-gate warnings",
+    )
     result.add_argument("--format", choices=("text", "json"), default="text")
     return result
 
@@ -167,6 +248,9 @@ def estimate(args: argparse.Namespace) -> Estimate:
         warnings.append(
             "target primary shard size is outside the usual 25-50 GiB range"
         )
+    if (args.peak_qps is None) != (args.qps_per_node is None):
+        raise ValueError("peak-qps and qps-per-node must be supplied together")
+    warnings.extend(version_warnings(args))
     if args.non_vector_gib == 0 and args.primary_index_gib is None:
         warnings.append(
             "non-vector data is zero; treat storage and shard results as a lower bound"
@@ -231,10 +315,41 @@ def estimate(args: argparse.Namespace) -> Estimate:
         if args.ebs_gib_per_node is not None
         else None
     )
+    nodes_by_qps = (
+        math.ceil(args.peak_qps / args.qps_per_node)
+        if args.peak_qps is not None
+        else None
+    )
+
+    rescore_pool_gib = None
+    page_cache_per_node = None
+    nodes_by_page_cache = None
+    if args.rescore_bytes_per_dimension > 0:
+        rescore_pool_gib = (
+            args.vector_count
+            * args.dimension
+            * args.rescore_bytes_per_dimension
+            * (args.replicas + 1)
+            / GIB
+        )
+        if args.instance_memory_gib is not None:
+            heap = min(args.instance_memory_gib * 0.5, 32.0)
+            page_cache_per_node = args.instance_memory_gib - heap
+            if args.min_page_cache_coverage is not None:
+                # Each node also holds its share of KNN memory, so solve
+                # n * (page_cache_per_node) - total_knn >= coverage * pool.
+                needed = (
+                    args.min_page_cache_coverage * rescore_pool_gib
+                    + total_knn_memory_gib
+                )
+                nodes_by_page_cache = math.ceil(needed / page_cache_per_node)
+
     constraints = {
         "memory": nodes_by_memory,
         "cpu": nodes_by_cpu,
         "storage": nodes_by_storage,
+        "qps": nodes_by_qps,
+        "page_cache": nodes_by_page_cache,
         "availability": args.ha_minimum_nodes,
     }
     known = {key: value for key, value in constraints.items() if value is not None}
@@ -251,6 +366,27 @@ def estimate(args: argparse.Namespace) -> Estimate:
     ebs_per_final_node = (
         total_storage_gib / final_nodes if final_nodes and final_nodes > 0 else None
     )
+
+    page_cache_coverage = None
+    page_cache_per_final_node = None
+    if (
+        rescore_pool_gib
+        and page_cache_per_node is not None
+        and final_nodes
+    ):
+        cache_total = max(
+            page_cache_per_node * final_nodes - total_knn_memory_gib, 0.0
+        )
+        page_cache_per_final_node = cache_total / final_nodes
+        page_cache_coverage = cache_total / rescore_pool_gib
+        if page_cache_coverage < 1:
+            warnings.append(
+                "page cache covers {:.0%} of the rescore pool: warm steady state "
+                "still reads from disk for queries outside the hot set; budget "
+                "IOPS, warmup by query count, and a cold-start SLA".format(
+                    page_cache_coverage
+                )
+            )
 
     return Estimate(
         primary_vector_disk_gib=primary_vector_disk_gib,
@@ -271,6 +407,11 @@ def estimate(args: argparse.Namespace) -> Estimate:
         winning_constraints=winning,
         ebs_gib_per_final_node=ebs_per_final_node,
         warnings=warnings,
+        nodes_by_qps=nodes_by_qps,
+        rescore_pool_gib=rescore_pool_gib,
+        page_cache_per_node_gib=page_cache_per_final_node,
+        page_cache_coverage=page_cache_coverage,
+        nodes_by_page_cache=nodes_by_page_cache,
     )
 
 
@@ -318,6 +459,9 @@ def evaluate_candidates(args: argparse.Namespace) -> dict:
                 "nodes_by_memory": sizing.nodes_by_memory,
                 "nodes_by_cpu": sizing.nodes_by_cpu,
                 "nodes_by_storage": sizing.nodes_by_storage,
+                "nodes_by_qps": sizing.nodes_by_qps,
+                "nodes_by_page_cache": sizing.nodes_by_page_cache,
+                "page_cache_coverage": sizing.page_cache_coverage,
                 "ha_minimum_nodes": sizing.ha_minimum_nodes,
                 "winning_constraints": sizing.winning_constraints,
                 "monthly_instance_cost": instance_cost,
@@ -354,6 +498,13 @@ def evaluate_candidates(args: argparse.Namespace) -> dict:
             "total_provisioned_storage_gib": round(
                 common_sizing.total_provisioned_storage_gib, 2
             ),
+            "rescore_pool_gib": (
+                round(common_sizing.rescore_pool_gib, 2)
+                if common_sizing.rescore_pool_gib is not None
+                else None
+            ),
+            "opensearch_version": args.opensearch_version,
+            "warnings": common_sizing.warnings,
         },
         "options": options,
         "recommendation": (
@@ -380,12 +531,21 @@ def print_text(data: Estimate) -> None:
     print(f"Primary / active shards: {data.primary_shards} / {data.active_shards}")
     print(f"Required vCPU from active shards: {data.required_vcpu}")
     print(f"Total KNN memory: {values['total_knn_memory_gib']} GiB")
+    if values["rescore_pool_gib"] is not None:
+        print(f"Rescore pool (full-precision vectors): {values['rescore_pool_gib']} GiB")
     if data.final_data_nodes is not None:
         print(
-            "Node floors (memory/cpu/storage/HA): "
+            "Node floors (memory/cpu/storage/qps/page-cache/HA): "
             f"{data.nodes_by_memory}/{data.nodes_by_cpu}/"
-            f"{data.nodes_by_storage}/{data.ha_minimum_nodes}"
+            f"{data.nodes_by_storage}/{data.nodes_by_qps}/"
+            f"{data.nodes_by_page_cache}/{data.ha_minimum_nodes}"
         )
+        if data.page_cache_coverage is not None:
+            print(
+                f"Page cache coverage of rescore pool: "
+                f"{data.page_cache_coverage:.2f} "
+                f"({values['page_cache_per_node_gib']} GiB/node)"
+            )
         print(f"Final data nodes: {data.final_data_nodes}")
         print(f"Winning constraint(s): {', '.join(data.winning_constraints)}")
         print(f"EBS per final node: {values['ebs_gib_per_final_node']} GiB")
@@ -434,15 +594,20 @@ def print_candidate_options(report: dict) -> None:
             f"{option['ebs_required_gib_per_node']} GiB EBS required"
         )
         print(
-            "   Node floors memory/cpu/storage/HA: "
+            "   Node floors memory/cpu/storage/qps/page-cache/HA: "
             f"{option['nodes_by_memory']}/{option['nodes_by_cpu']}/"
-            f"{option['nodes_by_storage']}/{option['ha_minimum_nodes']}; "
+            f"{option['nodes_by_storage']}/{option['nodes_by_qps']}/"
+            f"{option['nodes_by_page_cache']}/{option['ha_minimum_nodes']}; "
             f"winner: {', '.join(option['winning_constraints'])}"
         )
+        if option["page_cache_coverage"] is not None:
+            print(f"   Page cache coverage: {option['page_cache_coverage']}")
         print(
             f"   Compute ${option['monthly_instance_cost']} + "
             f"storage ${option['monthly_storage_cost']}"
         )
+    for warning in assumptions["warnings"]:
+        print(f"Warning: {warning}")
     print("Costs exclude provisioned IOPS, throughput, and data transfer.")
     print(f"Recommendation: {report['recommendation']}")
 
