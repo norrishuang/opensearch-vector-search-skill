@@ -115,6 +115,24 @@ test `ef_search=800, oversample_factor=2` when recall is the priority. Do not
 carry either result to another version, dataset, shard topology, or storage
 configuration without remeasurement.
 
+OpenSearch 3.9 notes: `mode` is deprecated in favor of `compression_level`; 8x and
+16x now map to 4-bit and 2-bit SQ, and `half_float` vectors support 1x and 16x. If
+VectorDBBench cannot create these mappings, pre-create the index with the target
+mapping on a dedicated benchmark index and run with `--skip-drop-old` so the
+client loads into it instead of recreating it. Always read back `GET <index>/_mapping` and record the actual
+encoder in the result label.
+
+Warm-state and query-set rules that changed conclusions in past runs:
+
+- Disk-based and memory-optimized indexes need tens of thousands of queries to
+  warm; report `kb/query` (disk bytes read per shard query) with each result and
+  discard the first run after a restart, blue/green change, or snapshot restore.
+- Repeated small query sets inflate keyword and hybrid QPS 5-16x. Use distinct
+  queries for capacity claims.
+- Record `IopsThrottle`, ReadIOPS vs provisioned IOPS, and CPU. A gp3 change from
+  4,500 to 16,000 IOPS turned a throttled r8g.4xlarge from 305.7 to 766.6 QPS;
+  warm runs without throttling were CPU-bound.
+
 ### 5. Execute in controlled phases
 
 1. Capture the run manifest and idle cluster metrics.

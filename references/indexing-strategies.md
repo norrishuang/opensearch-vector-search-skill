@@ -492,3 +492,43 @@ PUT /_index_template/logs_template
 - [OpenSearch Mapping Documentation](https://opensearch.org/docs/latest/field-types/)
 - [Index Settings Reference](https://opensearch.org/docs/latest/api-reference/index-apis/create-index/)
 - [Index Lifecycle Management](https://opensearch.org/docs/latest/im-plugin/)
+
+## Vector Index Strategies (OpenSearch 3.x)
+
+### Bulk loading vectors
+
+```text
+1. Create the index with replicas 0, refresh_interval 60s (or -1),
+   index.knn.advanced.approximate_threshold = -1 (skip graph builds per refresh)
+2. Bulk load with parallel clients; watch data-node CPU and IopsThrottle
+3. approximate_threshold = 0, force merge, then restore refresh and replicas
+4. Warm with real queries before measuring or serving traffic
+```
+
+- Force merge on disk-based 1-bit indexes re-quantizes vectors on one merge thread
+  per shard; on one r8g.4xlarge a 100M x 768d index took 13-16 h. More IOPS does
+  not shorten it. Local NVMe (OI2) shortened the import itself (1 h 56 min vs
+  ~9 h 35 min on gp3 4,500 IOPS).
+- With GPU acceleration, AWS suggests `approximate_threshold` around 10,000 so the
+  GPU handles only large segments.
+
+### Shard sizing for vectors
+
+- Size shards from primary data volume (25-50 GiB targets in this skill), then
+  derive node count. Fewer, larger shards reduce fan-out and, for hybrid search,
+  disk reads per request (about 70 random reads per shard-level hybrid query).
+- Larger shards lengthen recovery; with 0 replicas include recovery time in the
+  decision.
+
+### Index layout at scale
+
+- Partition indexes by a stable business dimension (category, tenant) that may
+  later become a cluster boundary. Do not split clusters by hot/cold: moving
+  vectors between tiers means rebuilding HNSW graphs.
+- Use aliases with a write index plus ISM rollover by size. After rollover a
+  document ID may exist in older generations: locate it with
+  `_search` + `ids` on the alias (near real time) or probe with `GET <index>/_doc/<id>`
+  (real time, index name required), then update the returned `_index`. Use
+  `if_seq_no`/`if_primary_term` from the GET response for optimistic concurrency.
+- Changing encoder, bits, `compression_level`, `data_type`, or `index.knn` always
+  needs a new index (reindex or re-ingest, then alias switch).

@@ -267,6 +267,79 @@ def _extract_vector_fields(properties: dict, prefix: str = "") -> list:
     return fields
 
 
+COMPRESSION_BITS_FLOAT = {"1x": 32, "2x": 16, "4x": 8, "8x": 4, "16x": 2, "32x": 1}
+COMPRESSION_BITS_HALF_FLOAT = {"1x": 16, "16x": 1}
+
+
+def parse_version(number) -> tuple:
+    """Return (major, minor) from a version string such as '3.9.0'; None if unknown."""
+    if not number:
+        return None
+    try:
+        parts = str(number).split(".")
+        return int(parts[0]), int(parts[1]) if len(parts) > 1 else 0
+    except (ValueError, IndexError):
+        return None
+
+
+def vector_memory_profile(vf: dict) -> dict:
+    """Describe in-memory encoding and whether the field uses disk-based rescoring.
+
+    Mirrors the OpenSearch 3.9 compression_level table: 4x and above keep
+    quantized codes in memory and full-precision vectors on disk.
+    """
+    dim = vf.get("dimension") or 0
+    data_type = vf.get("data_type") or "float"
+    encoder_name = vf.get("encoder_name")
+    encoder_params = vf.get("encoder_params") or {}
+    mode = vf.get("mode")
+    compression = vf.get("compression_level")
+
+    full_bits = {"half_float": 16, "byte": 8, "binary": 1}.get(data_type, 32)
+    bits = full_bits
+    label = f"none ({data_type})"
+
+    if compression:
+        table = COMPRESSION_BITS_HALF_FLOAT if data_type == "half_float" else COMPRESSION_BITS_FLOAT
+        if compression in table:
+            bits = table[compression]
+        label = f"compression_level={compression} ({bits}-bit in memory)"
+    elif encoder_name == "sq":
+        bits = int(encoder_params.get("bits", 16))
+        if bits == 16:
+            label = f"SQ 16-bit ({encoder_params.get('type', 'fp16')}, 2x)"
+        else:
+            label = f"SQ {bits}-bit ({32 // bits}x)"
+    elif encoder_name == "binary":
+        bits = int(encoder_params.get("bits", 1))
+        label = f"legacy binary quantization {bits}-bit ({32 // bits}x)"
+    elif encoder_name == "pq":
+        pq_m = encoder_params.get("m", dim // 8 if dim else 0)
+        code_size = encoder_params.get("code_size", 8)
+        bits = (code_size * pq_m / dim) if dim else 0
+        label = f"product quantization (PQ m={pq_m}, code_size={code_size})"
+    elif mode == "on_disk":
+        # on_disk without compression_level defaults to 1-bit
+        bits = 1
+        label = "mode=on_disk default (1-bit)"
+
+    disk_based = bool(
+        (compression and compression in ("4x", "8x", "16x", "32x"))
+        or mode == "on_disk"
+    )
+    if mode == "in_memory" and compression == "4x":
+        disk_based = False
+    if mode == "on_disk" and compression:
+        label += " + on_disk"
+    return {
+        "bytes_per_dim": bits / 8,
+        "label": label,
+        "disk_based": disk_based,
+        "rescore_bytes_per_dim": (full_bits / 8) if disk_based else 0,
+        "one_bit": bits == 1,
+    }
+
+
 def get_index_detail(client: OpenSearch, index_name: str) -> dict:
     """Get detailed vector configuration for a specific index."""
     result = {"index": index_name}
@@ -285,6 +358,17 @@ def get_index_detail(client: OpenSearch, index_name: str) -> dict:
         }
     except Exception as e:
         result["settings"] = {"_error": str(e)}
+
+    try:
+        flat = client.indices.get_settings(index=index_name, flat_settings=True)
+        flat_idx = flat.get(index_name, {}).get("settings", {})
+        if isinstance(result.get("settings"), dict) and "_error" not in result["settings"]:
+            result["settings"]["memory_optimized_search"] = flat_idx.get(
+                "index.knn.memory_optimized_search")
+            result["settings"]["approximate_threshold"] = flat_idx.get(
+                "index.knn.advanced.approximate_threshold")
+    except Exception:
+        pass
 
     # Mappings - vector fields
     try:
@@ -339,49 +423,20 @@ def get_index_detail(client: OpenSearch, index_name: str) -> dict:
             for vf in result["vector_fields"]:
                 dim = vf.get("dimension", 0)
                 m = vf.get("hnsw_m") or 16
-                replicas = int(result.get("settings", {}).get("number_of_replicas", 1) or 1)
+                raw_replicas = result.get("settings", {}).get("number_of_replicas")
+                replicas = int(raw_replicas) if raw_replicas not in (None, "") else 1
 
-                # Determine compression ratio
-                encoder_name = vf.get("encoder_name")
-                encoder_params = vf.get("encoder_params") or {}
+                profile = vector_memory_profile(vf)
+                bytes_per_dim = profile["bytes_per_dim"]
+                compression_label = profile["label"]
                 mode = vf.get("mode")
-                compression = vf.get("compression_level")
-                data_type = vf.get("data_type", "float")
-
-                bytes_per_dim = 4  # float32 default
-                compression_label = "none (float32)"
-
-                if data_type == "byte":
-                    bytes_per_dim = 1
-                    compression_label = "byte (4x)"
-                elif encoder_name == "sq":
-                    sq_type = encoder_params.get("type", "")
-                    if sq_type == "fp16":
-                        bytes_per_dim = 2
-                        compression_label = "FP16 (2x)"
-                    elif sq_type in ("int8", "byte"):
-                        bytes_per_dim = 1
-                        compression_label = "byte/int8 (4x)"
-                elif encoder_name == "binary":
-                    bits = encoder_params.get("bits", 1)
-                    bytes_per_dim = bits / 8
-                    compression_label = f"binary {bits}-bit ({int(32/bits)}x)"
-                elif encoder_name == "pq":
-                    # PQ: code_size bits per sub-vector, m sub-vectors
-                    pq_m = encoder_params.get("m", dim // 8)
-                    code_size = encoder_params.get("code_size", 8)
-                    total_bytes = (code_size / 8) * pq_m
-                    bytes_per_dim = total_bytes / dim if dim > 0 else 0
-                    compression_label = f"product quantization (PQ m={pq_m}, code_size={code_size})"
-
-                if mode == "on_disk":
-                    compression_label += " + disk mode"
-                    if compression:
-                        compression_label += f" (compression_level={compression})"
 
                 # HNSW memory formula: 1.1 * (bytes_per_dim * d + 8 * m) * num_vectors * (replicas+1)
                 mem_bytes = 1.1 * (bytes_per_dim * dim + 8 * m) * doc_count * (replicas + 1)
                 mem_gb = mem_bytes / (1024**3)
+                # Disk-based fields rescore from full-precision vectors via page cache
+                rescore_gb = (doc_count * dim * profile["rescore_bytes_per_dim"]
+                              * (replicas + 1) / (1024**3))
 
                 result["memory_estimates"].append({
                     "field": vf["name"],
@@ -392,7 +447,9 @@ def get_index_detail(client: OpenSearch, index_name: str) -> dict:
                     "compression": compression_label,
                     "bytes_per_dim": bytes_per_dim,
                     "estimated_memory_gb": round(mem_gb, 2),
-                    "mode": mode or "in_memory",
+                    "disk_based": profile["disk_based"],
+                    "rescore_pool_gb": round(rescore_gb, 2) if profile["disk_based"] else None,
+                    "mode": mode or ("disk_based" if profile["disk_based"] else "in_memory"),
                 })
 
     return result
@@ -519,9 +576,10 @@ def generate_recommendations(cluster_overview: dict, knn_indices: list,
         })
 
     # Analyze each k-NN index
+    version = parse_version((cluster_overview.get("version") or {}).get("number"))
     if index_details:
         for detail in index_details:
-            _analyze_index_config(detail, recommendations)
+            _analyze_index_config(detail, recommendations, version)
     elif knn_indices:
         for idx in knn_indices:
             if idx.get("vector_fields_summary"):
@@ -536,21 +594,11 @@ def generate_recommendations(cluster_overview: dict, knn_indices: list,
                             "message": f"Using '{vf['engine']}' engine. FAISS is recommended for better performance.",
                             "action": "Consider migrating to FAISS engine. Requires reindex."
                         })
-                    # Check space_type
-                    if vf.get("space_type") and vf["space_type"] == "l2":
-                        recommendations.append({
-                            "severity": "INFO",
-                            "category": "space_type",
-                            "index": idx["index"],
-                            "field": vf["name"],
-                            "message": f"Using 'l2' space type. 'cosine' is recommended for broader applicability.",
-                            "action": "Consider using cosine similarity unless L2 distance is specifically required."
-                        })
 
     return recommendations
 
 
-def _analyze_index_config(detail: dict, recommendations: list):
+def _analyze_index_config(detail: dict, recommendations: list, version: tuple = None):
     """Analyze a single index configuration and add recommendations."""
     index_name = detail.get("index", "unknown")
     settings = detail.get("settings", {})
@@ -601,9 +649,12 @@ def _analyze_index_config(detail: dict, recommendations: list):
                 "category": "space_type",
                 "index": index_name,
                 "field": field_name,
-                "message": "Using 'l2' (Euclidean distance). 'cosine' is generally recommended.",
-                "action": "Use cosine similarity unless L2 is specifically required by your embedding model."
+                "message": "Using 'l2'. Confirm it matches the embedding model's training metric.",
+                "action": "Keep l2 if the model specifies it; use cosinesimil or innerproduct only when the model or normalization supports it."
             })
+
+        profile = vector_memory_profile(vf)
+        _version_checks(index_name, field_name, vf, profile, settings, version, recommendations)
 
         # HNSW parameter checks
         if m is not None:
@@ -637,27 +688,25 @@ def _analyze_index_config(detail: dict, recommendations: list):
                     "action": "Increase ef_construction to 256-512 for better recall. Requires reindex."
                 })
 
-        # Quantization recommendations for large indices
+        # Quantization / disk-based suggestion for large uncompressed fields
         doc_count = stats.get("docs_count", 0) or 0
-        if doc_count > 10_000_000 and not encoder_name and data_type == "float" and not mode:
+        if (doc_count > 10_000_000 and not encoder_name and data_type == "float"
+                and not mode and not vf.get("compression_level")):
+            if version is None or version >= (3, 6):
+                action = ("Benchmark disk-based 1-bit SQ (compression_level 32x, oversample 2, "
+                          "ef_search 100-200) against the current index; on 3.9 also 16x/8x SQ "
+                          "and half_float. Needs OpenSearch 3.6+ (3.7+ preferred) and a reindex.")
+            else:
+                action = ("Upgrade to OpenSearch 3.7+ before adopting disk-based search "
+                          "(no prefetch below 3.6). On this version FP16 in memory is the "
+                          "low-risk compression option. Requires reindex.")
             recommendations.append({
                 "severity": "INFO",
                 "category": "quantization",
                 "index": index_name,
                 "field": field_name,
-                "message": f"Index has {doc_count:,} docs with no compression. Consider quantization to reduce memory.",
-                "action": "Use Byte quantization (4x, <5% recall loss) or FP16 (2x, <2% recall loss). Requires reindex."
-            })
-
-        # Disk mode recommendation for very large indices
-        if doc_count > 50_000_000 and not mode:
-            recommendations.append({
-                "severity": "INFO",
-                "category": "disk_mode",
-                "index": index_name,
-                "field": field_name,
-                "message": f"Index has {doc_count:,} docs. Disk mode can reduce memory by 32x.",
-                "action": "If latency tolerance is 100-200ms, consider mode: on_disk with compression. Requires reindex."
+                "message": f"Index has {doc_count:,} docs stored as uncompressed float32 in memory.",
+                "action": action
             })
 
     # Memory estimate warnings
@@ -708,6 +757,53 @@ def _analyze_index_config(detail: dict, recommendations: list):
                 "message": "refresh_interval is 1s (default). For large vector indices, 30s is recommended.",
                 "action": "Set refresh_interval to 30s to reduce indexing overhead."
             })
+
+
+def _version_checks(index_name, field_name, vf, profile, settings, version, recommendations):
+    """Version-dependent findings for OpenSearch 3.x vector features."""
+    encoder_name = vf.get("encoder_name")
+    encoder_params = vf.get("encoder_params") or {}
+    mode = vf.get("mode")
+
+    def add(severity, category, message, action):
+        recommendations.append({
+            "severity": severity, "category": category, "index": index_name,
+            "field": field_name, "message": message, "action": action,
+        })
+
+    if profile["disk_based"] and version is not None and version < (3, 6):
+        add("CRITICAL", "version",
+            f"Disk-based vector field on OpenSearch {version[0]}.{version[1]}, which lacks prefetch.",
+            "Upgrade to 3.7+ (measured 100M x 768d 32x: 2.84 QPS on 3.3 vs 674.86 on 3.7).")
+    elif profile["disk_based"] and version == (3, 6):
+        add("INFO", "version",
+            "Disk-based field on OpenSearch 3.6.",
+            "Confirm knn.feature.prefetch.enabled=true (enabled by default only from 3.7).")
+
+    if encoder_name == "binary":
+        bits = int(encoder_params.get("bits", 1))
+        if version is not None and version < (3, 6):
+            action = "Plan an upgrade to 3.7+ and migrate to SQ (requires reindex)."
+        elif bits == 1 or version is None or version >= (3, 9):
+            action = (f"Migrate to SQ {bits}-bit (encoder.name=sq or compression_level "
+                      f"{32 // bits}x); SQ beats legacy BQ on recall and latency. "
+                      "Requires reindex; benchmark first.")
+        else:
+            action = ("Before 3.9 SQ has only 1 and 16 bits: test 1-bit SQ (32x) with "
+                      "oversample 2, or upgrade to 3.9 for 2-bit/4-bit SQ. Requires reindex.")
+        add("WARNING", "quantization", f"Field uses legacy binary quantization ({bits}-bit).", action)
+
+    if mode and version is not None and version >= (3, 9):
+        add("INFO", "mapping",
+            f"Field sets 'mode: {mode}', deprecated in 3.9.",
+            "Existing mappings keep working; use compression_level in new mappings.")
+
+    mos = str((settings or {}).get("memory_optimized_search", "")).lower() == "true"
+    if profile["one_bit"] or profile["disk_based"] or mos or vf.get("engine") == "lucene":
+        add("INFO", "monitoring",
+            "Vectors are served through mmap/page cache (1-bit, disk-based, memory-optimized, or Lucene).",
+            "graph_memory_usage and KNNGraphMemoryUsage* stay near 0 on this path; alarm on "
+            "ReadIOPS, IopsThrottle, and search latency, and warm with real queries after restarts.")
 
 
 def main():

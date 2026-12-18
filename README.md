@@ -6,13 +6,14 @@ Supports **[OpenClaw](https://openclaw.ai)** and **[Kiro](https://kiro.dev)**.
 
 ## Features
 
-- **Vector Search Configuration** — FAISS/HNSW parameter tuning, disk mode, space type selection
-- **Capacity Planning** — Storage/shard, vCPU, HNSW memory, and instance sizing constraints
+- **OpenSearch 3.1-3.9 Capability Matrix** 🆕 — Version gates for prefetch, 1/2/4-bit scalar quantization, `half_float`, bf16, and `compression_level`, with upgrade value by starting version
+- **Vector Search Configuration** — FAISS/HNSW tuning, in-memory vs disk-based search, rescoring, cold start, monitoring, troubleshooting
+- **Capacity Planning** — Storage/shard, vCPU, HNSW memory, QPS, page-cache (rescore pool), and availability constraints
 - **Guided Sizing Intake** — Interactive choices for vector count, dimensions, algorithm, mode, compression, performance, and availability
-- **Quantization Techniques** — FP16, Byte, Binary, Product Quantization with recall/cost tradeoffs
+- **Quantization Techniques** — SQ 1/2/4/16-bit, half_float, bf16, legacy BQ, byte, PQ with recall/cost tradeoffs
 - **Cost Estimation** — Three instance options ranked by monthly cost from high to low
 - **Cluster Tuning** — JVM, thread pools, shard strategies, node roles
-- **Performance Benchmarks** — QPS/latency/recall data for various configurations
+- **Performance Benchmarks** — Measured 3.x results (3.3 vs 3.7, r8g vs OI2 on 3.9, IOPS A/B, cold vs warm, hybrid capacity) with conditions
 - **VectorDBBench Runner Skill** — Reproducible benchmark planning for managed domains, Serverless, on-disk, quantization, and the OpenSearch s3vector engine
 - **Live Cluster Analyzer** 🆕 — Connect to any OpenSearch cluster, auto-discover k-NN indices, analyze vector configs, and generate optimization recommendations (read-only)
 
@@ -107,7 +108,8 @@ Then reference it in your agent JSON (`.kiro/agents/<agent>.json`):
 ├── agents/
 │   └── openai.yaml                       # Skill UI metadata and guided default prompt
 ├── references/
-│   ├── vector-search.md                  # k-NN, HNSW, disk mode guide
+│   ├── version-capabilities-3x.md        # OpenSearch 3.1-3.9 vector capability matrix
+│   ├── vector-search.md                  # k-NN, compression levels, cold start, troubleshooting
 │   ├── capacity-planning-intake.md        # Guided user questionnaire and defaults
 │   ├── quantization-1bit-32x.md           # 1-bit SQ on-disk tuning and cost data
 │   ├── quantization-techniques.md        # Compression techniques comparison
@@ -121,6 +123,7 @@ Then reference it in your agent JSON (`.kiro/agents/<agent>.json`):
 │   ├── get_opensearch_pricing.py         # AWS Pricing API query tool
 │   ├── estimate_vector_resources.py       # Storage, shard, CPU, and memory sizing
 │   └── analyze_cluster.py               # Live cluster analyzer (read-only)
+├── tests/                                # Unit tests for the scripts
 └── opensearch-vector-benchmark/
     ├── SKILL.md                          # VectorDBBench workflow and safety guardrails
     ├── references/                       # Scenario, runbook, and result-analysis guidance
@@ -207,9 +210,14 @@ Requires `boto3` and valid AWS credentials.
 ### HNSW Memory (AWS Official)
 
 ```
-Unquantized:  Memory = 1.1 × (4 × d + 8 × m) × num_vectors × (replicas + 1)
-FP16 (2x):    Memory = 1.1 × (2 × d + 8 × m) × num_vectors × (replicas + 1)
-Byte (4x):    Memory = 1.1 × (1 × d + 8 × m) × num_vectors × (replicas + 1)
+Memory = 1.1 × (d × bits_per_dimension / 8 + 8 × m) × num_vectors × (replicas + 1)
+bits_per_dimension: FP32 32 | FP16/half_float 16 | 4-bit SQ 4 | 2-bit SQ 2 | 1-bit SQ 1
+```
+
+### Disk-Based Rescore Pool (page-cache demand)
+
+```
+Rescore pool = num_vectors × d × (4 for float | 2 for half_float) × (replicas + 1)
 ```
 
 ### Node Memory Allocation
@@ -225,7 +233,7 @@ KNN available = (node_memory - JVM Heap) × 75%
 Primary shards = ceil(primary index GiB / target primary shard GiB)
 Active shards = primary shards × (replicas + 1)
 Required vCPU = ceil(active shards / active shards per vCPU)
-Final nodes = max(nodes by memory, CPU, storage, and availability)
+Final nodes = max(nodes by memory, CPU, storage, QPS, and availability)
 ```
 
 ## License

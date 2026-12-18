@@ -546,3 +546,21 @@ Use the profile API:
 - [OpenSearch Query DSL](https://opensearch.org/docs/latest/query-dsl/)
 - [Performance Tuning Guide](https://opensearch.org/docs/latest/tuning-your-cluster/)
 - [Cache Mechanism Details](https://opensearch.org/docs/latest/api-reference/index-apis/clear-cache/)
+
+## Vector and Hybrid Query Notes (OpenSearch 3.x)
+
+- OpenSearch `knn.k` is per shard. Total candidates = `k x shards` before the
+  coordinator reduces to `size`.
+- Disk-based fields: keep `ef_search` low (100-200) and use
+  `rescore.oversample_factor` (default 2.0 at 32x) for recall. First-pass
+  candidates are clamped to 100-10,000.
+- Use `docvalue_fields` instead of `_source` to return vectors (3.7 measured 5.5x
+  faster at 768d, k=1000), or exclude vectors from `_source` responses.
+- Hybrid queries use the `hybrid` query with a search pipeline for normalization
+  or RRF (`score-ranker-processor`). Capacity tests must use distinct queries;
+  repeated queries inflated hybrid QPS 7-16x.
+- Keyword (BM25) CPU: in a 41M-document test, raising `minimum_should_match` from
+  50% to 60% gave 3.34x QPS. Setting `track_total_hits` to 1000 or false made the
+  same msm queries 2.6-4.2x slower, contrary to common advice; measure before
+  changing it. Moving `should` clauses into `rescore` gave no gain and conflicts
+  with `search_after`.
